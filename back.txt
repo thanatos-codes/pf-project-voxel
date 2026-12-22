@@ -1,0 +1,565 @@
+#include "raylib.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#define W 32
+#define H 16
+#define D 32
+#define NUM_OBJ 4
+#define NUM_TREES 18
+#define NUM_ENEMIES 3
+#define REACH 6.0f
+#define ENEMY_REACH 3.0f
+#define ENEMY_HEALTH 5
+#define PLAYER_HEALTH 5
+#define ENEMY_SPEED 1.5f
+#define ENEMY_ATTACK_RANGE 2.0f
+#define HURT_DELAY 1.0f
+#define WALK_SPEED 4.5f
+#define GRAVITY 20.0f
+#define JUMP_SPEED 7.5f
+#define PLAYER_WIDTH 0.6f
+#define PLAYER_HEIGHT 1.8f
+#define EYE_HEIGHT 1.6f
+#define MOUSE_SENS 0.003f
+
+enum { AIR, GRASS, DIRT, STONE, WOOD, LEAVES, NUM_BLOCKS };
+typedef enum { STATE_MENU, STATE_PLAYING, STATE_WON, STATE_LOST } GameState;
+
+typedef struct { const char *text; int target; int progress; } Objective;
+typedef struct { Vector3 pos; int health; int alive; float flash; } Enemy;
+typedef struct { Vector3 pos; float vy; int onGround; float yaw; float pitch; int fresh; } Player;
+
+static unsigned char world[W][H][D];
+static const Color blockColor[NUM_BLOCKS] = { BLANK, GREEN, BROWN, GRAY, { 90, 60, 30, 255 }, { 30, 120, 40, 255 } };
+static const char *blockName[NUM_BLOCKS] = { "Air", "Grass", "Dirt", "Stone", "Wood", "Leaves" };
+static int inventory[NUM_BLOCKS];
+static Objective objectives[NUM_OBJ];
+static Enemy enemies[NUM_ENEMIES];
+static Player player;
+static float timer = 0.0f;
+static int selected = STONE;
+static int playerHealth = PLAYER_HEALTH;
+static float hurtTimer = 0.0f;
+static Sound breakSound, placeSound, hitSound;
+static Music bgMusic;
+
+static int InBounds(int x, int y, int z) {
+    return x >= 0 && x < W && y >= 0 && y < H && z >= 0 && z < D;
+}
+
+static unsigned char Get(int x, int y, int z) {
+    return InBounds(x, y, z) ? world[x][y][z] : AIR;
+}
+
+static int IsSolid(int x, int y, int z) {
+    if (x < 0 || x >= W || z < 0 || z >= D || y < 0) return 1;
+    if (y >= H) return 0;
+    return world[x][y][z] != AIR;
+}
+
+static int GroundHeight(int x, int z) {
+    for (int y = H - 1; y >= 0; y--) {
+        unsigned char b = Get(x, y, z);
+        if (b != AIR && b != WOOD && b != LEAVES) return y;
+    }
+    return 0;
+}
+
+static void FindClearColumn(int *x, int *z) {
+    for (int tries = 0; tries < W; tries++) {
+        int gy = GroundHeight(*x, *z);
+        if (Get(*x, gy + 1, *z) == AIR && Get(*x, gy + 2, *z) == AIR) return;
+        *x = (*x + 1) % W;
+    }
+}
+
+static void PlantTree(int x, int z) {
+    int gy = GroundHeight(x, z);
+    if (gy + 5 >= H || Get(x, gy + 1, z) != AIR) return;
+    for (int dy = 1; dy <= 4; dy++) world[x][gy + dy][z] = WOOD;
+    for (int dy = 3; dy <= 5; dy++) {
+        int r = (dy == 5) ? 1 : 2;
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                if (dx == 0 && dz == 0 && dy <= 4) continue;
+                if (dx * dx == 4 && dz * dz == 4) continue;
+                if (InBounds(x + dx, gy + dy, z + dz) && world[x + dx][gy + dy][z + dz] == AIR)
+                    world[x + dx][gy + dy][z + dz] = LEAVES;
+            }
+        }
+    }
+}
+
+static void GenerateWorld(void) {
+    memset(world, 0, sizeof(world));
+    for (int x = 0; x < W; x++) {
+        for (int z = 0; z < D; z++) {
+            int h = 6 + (int)(2.0f * sinf(x * 0.3f) + 2.0f * cosf(z * 0.25f));
+            if (h < 1) h = 1;
+            if (h > H - 1) h = H - 1;
+            for (int y = 0; y <= h; y++) {
+                world[x][y][z] = (y == h) ? GRASS : (y > h - 3 ? DIRT : STONE);
+            }
+        }
+    }
+    for (int i = 0; i < NUM_TREES; i++) {
+        PlantTree(GetRandomValue(3, W - 4), GetRandomValue(3, D - 4));
+    }
+}
+
+static int IsExposed(int x, int y, int z) {
+    return Get(x + 1, y, z) == AIR || Get(x - 1, y, z) == AIR ||
+           Get(x, y + 1, z) == AIR || Get(x, y - 1, z) == AIR ||
+           Get(x, y, z + 1) == AIR || Get(x, y, z - 1) == AIR;
+}
+
+static int Raycast(Ray ray, float maxDist, int hit[3], int prev[3]) {
+    prev[0] = (int)floorf(ray.position.x);
+    prev[1] = (int)floorf(ray.position.y);
+    prev[2] = (int)floorf(ray.position.z);
+    for (float t = 0.0f; t < maxDist; t += 0.02f) {
+        int cx = (int)floorf(ray.position.x + ray.direction.x * t);
+        int cy = (int)floorf(ray.position.y + ray.direction.y * t);
+        int cz = (int)floorf(ray.position.z + ray.direction.z * t);
+        if (Get(cx, cy, cz) != AIR) {
+            hit[0] = cx; hit[1] = cy; hit[2] = cz;
+            return 1;
+        }
+        prev[0] = cx; prev[1] = cy; prev[2] = cz;
+    }
+    return 0;
+}
+
+static void DrawWorld(void) {
+    for (int x = 0; x < W; x++)
+        for (int y = 0; y < H; y++)
+            for (int z = 0; z < D; z++) {
+                unsigned char b = world[x][y][z];
+                if (b == AIR || !IsExposed(x, y, z)) continue;
+                Vector3 c = { x + 0.5f, y + 0.5f, z + 0.5f };
+                DrawCube(c, 1.0f, 1.0f, 1.0f, blockColor[b]);
+                DrawCubeWires(c, 1.0f, 1.0f, 1.0f, (Color){ 0, 0, 0, 80 });
+            }
+}
+
+static void BreakBlock(int hit[3]) {
+    unsigned char b = Get(hit[0], hit[1], hit[2]);
+    if (b == AIR) return;
+    world[hit[0]][hit[1]][hit[2]] = AIR;
+    PlaySound(breakSound);
+    inventory[b]++;
+    if (b == STONE) objectives[0].progress++;
+    if (b == DIRT)  objectives[2].progress++;
+}
+
+static void PlaceBlock(int prev[3], Vector3 feet) {
+    if (!InBounds(prev[0], prev[1], prev[2])) return;
+    if (Get(prev[0], prev[1], prev[2]) != AIR) return;
+    if (inventory[selected] <= 0) return;
+
+    float r = PLAYER_WIDTH / 2.0f;
+    if (feet.x + r > prev[0] && feet.x - r < prev[0] + 1 &&
+        feet.y + PLAYER_HEIGHT > prev[1] && feet.y < prev[1] + 1 &&
+        feet.z + r > prev[2] && feet.z - r < prev[2] + 1) return;
+
+    world[prev[0]][prev[1]][prev[2]] = (unsigned char)selected;
+    PlaySound(placeSound);
+    inventory[selected]--;
+    objectives[1].progress++;
+}
+
+static void InitObjectives(void) {
+    objectives[0] = (Objective){ "Collect 10 stone", 10, 0 };
+    objectives[1] = (Objective){ "Place 5 blocks", 5, 0 };
+    objectives[2] = (Objective){ "Collect 8 dirt", 8, 0 };
+    objectives[3] = (Objective){ "Defeat all enemies", NUM_ENEMIES, 0 };
+}
+
+static const int enemySpawn[NUM_ENEMIES][2] = { { 24, 24 }, { 8, 24 }, { 24, 8 } };
+
+static void InitEnemies(void) {
+    for (int i = 0; i < NUM_ENEMIES; i++) {
+        int x = enemySpawn[i][0], z = enemySpawn[i][1];
+        FindClearColumn(&x, &z);
+        enemies[i].pos    = (Vector3){ x + 0.5f, GroundHeight(x, z) + 1.5f, z + 0.5f };
+        enemies[i].health = ENEMY_HEALTH;
+        enemies[i].alive  = 1;
+        enemies[i].flash  = 0.0f;
+    }
+}
+
+static void ResetPlayer(void) {
+    int x = W / 2, z = D / 2;
+    FindClearColumn(&x, &z);
+    player.pos      = (Vector3){ x + 0.5f, GroundHeight(x, z) + 1.0f, z + 0.5f };
+    player.vy       = 0.0f;
+    player.onGround = 1;
+    player.yaw      = 0.0f;
+    player.pitch    = -0.3f;
+    player.fresh    = 2;
+}
+
+static void ResetGame(void) {
+    GenerateWorld();
+    memset(inventory, 0, sizeof(inventory));
+    InitObjectives();
+    InitEnemies();
+    ResetPlayer();
+    timer = 0.0f;
+    selected = STONE;
+    playerHealth = PLAYER_HEALTH;
+    hurtTimer = HURT_DELAY;
+}
+
+static int ObjectivesDone(void) {
+    for (int i = 0; i < NUM_OBJ; i++) {
+        if (objectives[i].progress < objectives[i].target) return 0;
+    }
+    return 1;
+}
+
+static int CanEnter(Enemy *e, float nx, float nz) {
+    int cx = (int)floorf(nx), cz = (int)floorf(nz);
+    if (!InBounds(cx, 0, cz)) return 0;
+    int here  = GroundHeight((int)e->pos.x, (int)e->pos.z);
+    int there = GroundHeight(cx, cz);
+    return there - here <= 1 && Get(cx, there + 1, cz) == AIR;
+}
+
+static void MoveEnemy(Enemy *e, Vector3 target, float dt) {
+    float dx = target.x - e->pos.x;
+    float dz = target.z - e->pos.z;
+    float flat = sqrtf(dx * dx + dz * dz);
+    if (flat > 0.1f) {
+        float nx = e->pos.x + dx / flat * ENEMY_SPEED * dt;
+        float nz = e->pos.z + dz / flat * ENEMY_SPEED * dt;
+        if (CanEnter(e, nx, nz))              { e->pos.x = nx; e->pos.z = nz; }
+        else if (CanEnter(e, nx, e->pos.z))   e->pos.x = nx;
+        else if (CanEnter(e, e->pos.x, nz))   e->pos.z = nz;
+    }
+    e->pos.y = GroundHeight((int)e->pos.x, (int)e->pos.z) + 1.5f;
+}
+
+static void UpdateEnemies(Vector3 feet, float dt) {
+    Vector3 body = { feet.x, feet.y + PLAYER_HEIGHT / 2.0f, feet.z };
+    hurtTimer -= dt;
+    for (int i = 0; i < NUM_ENEMIES; i++) {
+        Enemy *e = &enemies[i];
+        if (!e->alive) continue;
+        if (e->flash > 0.0f) e->flash -= dt;
+        MoveEnemy(e, body, dt);
+
+        float dx = body.x - e->pos.x;
+        float dy = body.y - e->pos.y;
+        float dz = body.z - e->pos.z;
+        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (dist < ENEMY_ATTACK_RANGE && hurtTimer <= 0.0f) {
+            playerHealth--;
+            hurtTimer = HURT_DELAY;
+        }
+    }
+}
+
+static int HitEnemy(Ray ray) {
+    int best = -1;
+    float bestDist = ENEMY_REACH;
+    for (int i = 0; i < NUM_ENEMIES; i++) {
+        if (!enemies[i].alive) continue;
+        Vector3 p = enemies[i].pos;
+        BoundingBox box = { { p.x - 0.5f, p.y - 0.5f, p.z - 0.5f },
+                            { p.x + 0.5f, p.y + 0.5f, p.z + 0.5f } };
+        RayCollision rc = GetRayCollisionBox(ray, box);
+        if (rc.hit && rc.distance < bestDist) {
+            best = i;
+            bestDist = rc.distance;
+        }
+    }
+    if (best < 0) return 0;
+
+    PlaySound(hitSound);
+    enemies[best].flash = 0.15f;
+    enemies[best].health--;
+    if (enemies[best].health <= 0) {
+        enemies[best].alive = 0;
+        objectives[3].progress++;
+    }
+    return 1;
+}
+
+static void DrawEnemies(void) {
+    for (int i = 0; i < NUM_ENEMIES; i++) {
+        if (!enemies[i].alive) continue;
+        Vector3 p = enemies[i].pos;
+        DrawCube(p, 1.0f, 1.0f, 1.0f, enemies[i].flash > 0.0f ? WHITE : RED);
+        DrawCubeWires(p, 1.0f, 1.0f, 1.0f, BLACK);
+    }
+}
+
+static int EnemiesLeft(void) {
+    int n = 0;
+    for (int i = 0; i < NUM_ENEMIES; i++) if (enemies[i].alive) n++;
+    return n;
+}
+
+static int Collides(Vector3 p) {
+    float r = PLAYER_WIDTH / 2.0f;
+    int x0 = (int)floorf(p.x - r), x1 = (int)floorf(p.x + r);
+    int y0 = (int)floorf(p.y),     y1 = (int)floorf(p.y + PLAYER_HEIGHT);
+    int z0 = (int)floorf(p.z - r), z1 = (int)floorf(p.z + r);
+    for (int x = x0; x <= x1; x++)
+        for (int y = y0; y <= y1; y++)
+            for (int z = z0; z <= z1; z++)
+                if (IsSolid(x, y, z)) return 1;
+    return 0;
+}
+
+static void TryMove(Vector3 test) {
+    if (!Collides(test)) {
+        player.pos.x = test.x;
+        player.pos.z = test.z;
+    } else if (player.onGround) {
+        test.y += 1.0f;
+        if (!Collides(test)) player.pos = test;
+    }
+}
+
+static void UpdatePlayer(Camera3D *camera, float dt) {
+    if (dt > 0.05f) dt = 0.05f;
+
+    Vector2 md = GetMouseDelta();
+    if (player.fresh > 0) { player.fresh--; md = (Vector2){ 0.0f, 0.0f }; }
+    player.yaw   -= md.x * MOUSE_SENS;
+    player.pitch -= md.y * MOUSE_SENS;
+    if (player.pitch >  1.5f) player.pitch =  1.5f;
+    if (player.pitch < -1.5f) player.pitch = -1.5f;
+
+    float fx = sinf(player.yaw), fz = cosf(player.yaw);
+    float rx = -fz,              rz = fx;
+    float mx = 0.0f, mz = 0.0f;
+    if (IsKeyDown(KEY_W)) { mx += fx; mz += fz; }
+    if (IsKeyDown(KEY_S)) { mx -= fx; mz -= fz; }
+    if (IsKeyDown(KEY_D)) { mx += rx; mz += rz; }
+    if (IsKeyDown(KEY_A)) { mx -= rx; mz -= rz; }
+    float len = sqrtf(mx * mx + mz * mz);
+    if (len > 0.0f) {
+        mx = mx / len * WALK_SPEED * dt;
+        mz = mz / len * WALK_SPEED * dt;
+    }
+
+    Vector3 test = player.pos;
+    test.x += mx;
+    TryMove(test);
+    test = player.pos;
+    test.z += mz;
+    TryMove(test);
+
+    if (IsKeyPressed(KEY_SPACE) && player.onGround) player.vy = JUMP_SPEED;
+    player.vy -= GRAVITY * dt;
+    test = player.pos;
+    test.y += player.vy * dt;
+    if (Collides(test)) {
+        player.onGround = (player.vy < 0.0f);
+        player.vy = 0.0f;
+    } else {
+        player.pos.y = test.y;
+        player.onGround = 0;
+    }
+
+    camera->position = (Vector3){ player.pos.x, player.pos.y + EYE_HEIGHT, player.pos.z };
+    camera->target = (Vector3){
+        camera->position.x + cosf(player.pitch) * sinf(player.yaw),
+        camera->position.y + sinf(player.pitch),
+        camera->position.z + cosf(player.pitch) * cosf(player.yaw) };
+}
+
+static void DrawHotbar(void) {
+    int slot = 70, gap = 10, count = NUM_BLOCKS - 1;
+    int x0 = GetScreenWidth() / 2 - (count * slot + (count - 1) * gap) / 2;
+    int y = GetScreenHeight() - slot - 20;
+    for (int b = GRASS; b < NUM_BLOCKS; b++) {
+        int x = x0 + (b - 1) * (slot + gap);
+        DrawRectangle(x, y, slot, slot, Fade(BLACK, 0.4f));
+        DrawRectangle(x + 15, y + 12, slot - 30, slot - 34, blockColor[b]);
+        if (b == selected) DrawRectangleLinesEx((Rectangle){ (float)x, (float)y, (float)slot, (float)slot }, 3, YELLOW);
+        else               DrawRectangleLines(x, y, slot, slot, DARKGRAY);
+        DrawText(TextFormat("%d", b), x + 6, y + 4, 16, LIGHTGRAY);
+        DrawText(TextFormat("%d", inventory[b]), x + 6, y + slot - 20, 18, WHITE);
+    }
+}
+
+static int SaveGame(const char *file) {
+    FILE *f = fopen(file, "wb");
+    if (f == NULL) return 0;
+    int prog[NUM_OBJ];
+    for (int i = 0; i < NUM_OBJ; i++) prog[i] = objectives[i].progress;
+    int ok = 1;
+    ok &= fwrite(world, sizeof(world), 1, f) == 1;
+    ok &= fwrite(inventory, sizeof(inventory), 1, f) == 1;
+    ok &= fwrite(prog, sizeof(prog), 1, f) == 1;
+    ok &= fwrite(enemies, sizeof(enemies), 1, f) == 1;
+    ok &= fwrite(&player, sizeof(player), 1, f) == 1;
+    ok &= fwrite(&timer, sizeof(timer), 1, f) == 1;
+    fclose(f);
+    return ok;
+}
+
+static int LoadGame(const char *file) {
+    FILE *f = fopen(file, "rb");
+    if (f == NULL) return 0;
+    static unsigned char w2[W][H][D];
+    int inv2[NUM_BLOCKS], prog[NUM_OBJ];
+    Enemy e2[NUM_ENEMIES];
+    Player p2;
+    float t2;
+    int ok = 1;
+    ok &= fread(w2, sizeof(w2), 1, f) == 1;
+    ok &= fread(inv2, sizeof(inv2), 1, f) == 1;
+    ok &= fread(prog, sizeof(prog), 1, f) == 1;
+    ok &= fread(e2, sizeof(e2), 1, f) == 1;
+    ok &= fread(&p2, sizeof(p2), 1, f) == 1;
+    ok &= fread(&t2, sizeof(t2), 1, f) == 1;
+    fclose(f);
+    if (!ok) return 0;
+    ResetGame();
+    memcpy(world, w2, sizeof(world));
+    memcpy(inventory, inv2, sizeof(inventory));
+    for (int i = 0; i < NUM_OBJ; i++) objectives[i].progress = prog[i];
+    memcpy(enemies, e2, sizeof(enemies));
+    player = p2;
+    player.fresh = 2;
+    timer = t2;
+    return 1;
+}
+
+static void DrawHUD(void) {
+    int cx = GetScreenWidth() / 2, cy = GetScreenHeight() / 2;
+    DrawRectangle(cx - 8, cy - 1, 16, 2, WHITE);
+    DrawRectangle(cx - 1, cy - 8, 2, 16, WHITE);
+
+    DrawText(TextFormat("Health: %d / %d", playerHealth, PLAYER_HEALTH), 10, 10, 20, RED);
+    DrawText(TextFormat("Time: %.0f s", timer), 10, 36, 20, BLACK);
+
+    for (int i = 0; i < NUM_OBJ; i++) {
+        Objective o = objectives[i];
+        int p = o.progress > o.target ? o.target : o.progress;
+        const char *mark = (p >= o.target) ? "[x]" : "[ ]";
+        DrawText(TextFormat("%s %s (%d/%d)", mark, o.text, p, o.target),
+                 10, 72 + i * 24, 20, BLACK);
+    }
+    DrawText(TextFormat("Enemies left: %d", EnemiesLeft()), 10, 180, 20, MAROON);
+    DrawHotbar();
+    DrawFPS(10, GetScreenHeight() - 30);
+}
+
+int main(void) {
+    InitWindow(1024, 640, "Tiny Voxel Game");
+    SetTargetFPS(60);
+
+    InitAudioDevice();
+    breakSound = LoadSound("assets/block.mp3");
+    placeSound = LoadSound("assets/block.mp3");
+    hitSound   = LoadSound("assets/hit.mp3");
+    bgMusic    = LoadMusicStream("assets/music.mp3");
+    bgMusic.looping = true;
+    SetMusicVolume(bgMusic, 0.4f);
+    PlayMusicStream(bgMusic);
+
+    Camera3D camera = { 0 };
+    camera.up = (Vector3){ 0.0f, 1.0f, 0.0f };
+    camera.fovy = 70.0f;
+    camera.projection = CAMERA_PERSPECTIVE;
+    ResetGame();
+    GameState state = STATE_MENU;
+
+    while (!WindowShouldClose()) {
+        UpdateMusicStream(bgMusic);
+
+        if (state == STATE_MENU) {
+            if (IsKeyPressed(KEY_ENTER)) {
+                ResetGame();
+                DisableCursor();
+                state = STATE_PLAYING;
+            }
+            if (IsKeyPressed(KEY_L) && LoadGame("world.sav")) {
+                DisableCursor();
+                state = STATE_PLAYING;
+            }
+            BeginDrawing();
+            ClearBackground(SKYBLUE);
+            DrawText("TINY VOXEL GAME", 330, 200, 40, BLACK);
+            DrawText("ENTER = new game    L = load game    ESC = quit", 230, 280, 20, DARKGRAY);
+            EndDrawing();
+        }
+        else if (state == STATE_PLAYING) {
+            timer += GetFrameTime();
+            UpdatePlayer(&camera, GetFrameTime());
+            UpdateEnemies(player.pos, GetFrameTime());
+
+            for (int b = 1; b < NUM_BLOCKS; b++) {
+                if (IsKeyPressed(KEY_ONE + b - 1)) selected = b;
+            }
+            if (IsKeyPressed(KEY_F5)) TraceLog(LOG_INFO, SaveGame("world.sav") ? "Saved" : "Save failed");
+            if (IsKeyPressed(KEY_F9)) TraceLog(LOG_INFO, LoadGame("world.sav") ? "Loaded" : "Load failed");
+
+            Ray ray = GetScreenToWorldRay(
+                (Vector2){ GetScreenWidth() / 2.0f, GetScreenHeight() / 2.0f }, camera);
+            int hit[3], prev[3];
+            int hasHit = Raycast(ray, REACH, hit, prev);
+
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                if (!HitEnemy(ray) && hasHit) BreakBlock(hit);
+            }
+            if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && hasHit) {
+                PlaceBlock(prev, player.pos);
+            }
+
+            if (playerHealth <= 0) {
+                EnableCursor();
+                state = STATE_LOST;
+            } else if (ObjectivesDone()) {
+                EnableCursor();
+                state = STATE_WON;
+            }
+
+            BeginDrawing();
+            ClearBackground(SKYBLUE);
+            BeginMode3D(camera);
+                DrawWorld();
+                DrawEnemies();
+                if (hasHit) {
+                    DrawCubeWires((Vector3){ hit[0] + 0.5f, hit[1] + 0.5f, hit[2] + 0.5f },
+                                  1.02f, 1.02f, 1.02f, WHITE);
+                }
+            EndMode3D();
+            DrawHUD();
+            EndDrawing();
+        }
+        else if (state == STATE_LOST) {
+            if (IsKeyPressed(KEY_ENTER)) state = STATE_MENU;
+            BeginDrawing();
+            ClearBackground(SKYBLUE);
+            DrawText("YOU DIED", 380, 200, 50, MAROON);
+            DrawText("Press ENTER to return to the menu", 330, 300, 20, DARKGRAY);
+            EndDrawing();
+        }
+        else {  // STATE_WON
+            if (IsKeyPressed(KEY_ENTER)) state = STATE_MENU;
+            BeginDrawing();
+            ClearBackground(SKYBLUE);
+            DrawText("YOU WIN!", 400, 200, 50, DARKGREEN);
+            DrawText(TextFormat("Time: %.0f seconds", timer), 400, 280, 24, BLACK);
+            DrawText("Press ENTER to return to the menu", 330, 340, 20, DARKGRAY);
+            EndDrawing();
+        }
+    }
+
+    UnloadSound(breakSound);
+    UnloadSound(placeSound);
+    UnloadSound(hitSound);
+    UnloadMusicStream(bgMusic);
+    CloseAudioDevice();
+    CloseWindow();
+    return 0;
+}
