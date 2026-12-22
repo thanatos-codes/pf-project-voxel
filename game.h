@@ -7,7 +7,7 @@
 #define H 16
 #define D 32
 #define NUM_OBJ 4
-#define NUM_TREES 10
+#define NUM_TREES 5
 #define NUM_ENEMIES 3
 #define REACH 6.0f
 #define ENEMY_REACH 3.0f
